@@ -33,12 +33,15 @@ class LandLawChunkerFinal:
         # Regex: \[ (dấu ngoặc vuông mở), source:, \s* (khoảng trắng tùy ý), \d+ (số), \] (dấu ngoặc vuông đóng)
         text = re.sub(r"\[source:\s*\d+\]", "", text)
 
-        # 3. Nối dòng (Text Reconstruction)
+        # 3. Xóa các ký tự chỉ số trên (footnote nhỏ: ¹, ², ³...) thường gặp trong VBHN
+        text = re.sub(r"[¹²³⁴⁵⁶⁷⁸⁹⁰]", "", text)
+
+        # 4. Nối dòng (Text Reconstruction)
         # Thay thế xuống dòng đơn lẻ bằng khoảng trắng (để nối câu bị ngắt)
         # Giữ lại xuống dòng kép (để tách đoạn)
         text = re.sub(r"(?<!\n)\n(?!\n)", " ", text)
 
-        # 4. Chuẩn hóa khoảng trắng (xóa tab, space thừa)
+        # 5. Chuẩn hóa khoảng trắng (xóa tab, space thừa)
         text = re.sub(r"\s+", " ", text)
 
         return text.strip()
@@ -114,7 +117,7 @@ class LandLawChunkerFinal:
 
             # 1. Tạo text sạch để lưu DB
             final_db_text = self.clean_text_for_embedding(
-                f"{article_title}: {full_text}"
+                f"{article_title} | {full_text}"
             )
 
             # 2. Tìm tọa độ (Dùng text gốc chưa clean quá nhiều để dễ match)
@@ -173,7 +176,7 @@ class LandLawChunkerFinal:
                 # Lưu ý: article_preamble cần được clean nhẹ để nối chuỗi đẹp hơn
                 clean_art_preamble = self.clean_text_for_embedding(article_preamble)
 
-                full_chunk_text = f"{article_title}: {clean_art_preamble} Khoản {clause_id}. {clause_content}"
+                full_chunk_text = f"{article_title} | {clean_art_preamble} | Khoản {clause_id}: {clause_content}"
                 final_db_text = self.clean_text_for_embedding(full_chunk_text)
 
                 # Tìm tọa độ: Dùng nội dung gốc của khoản để tìm
@@ -214,7 +217,7 @@ class LandLawChunkerFinal:
 
                     # Tạo Chunk Điểm (Full Context)
                     # Prepend context: Tiêu đề + Lời dẫn Điều + Khoản số + Lời dẫn Khoản
-                    full_chunk_text = f"{article_title}: {clean_art_preamble} Khoản {clause_id}. {clean_clause_preamble} Điểm {point_id}) {point_content}"
+                    full_chunk_text = f"{article_title} | {clean_art_preamble} | Khoản {clause_id}: {clean_clause_preamble} | Điểm {point_id}) {point_content}"
                     final_db_text = self.clean_text_for_embedding(full_chunk_text)
 
                     # Tìm tọa độ điểm
