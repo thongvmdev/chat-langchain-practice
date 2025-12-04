@@ -43,7 +43,7 @@ class LandLawChunkerFinal:
 
         return text.strip()
 
-    def get_coordinates_fuzzy(self, search_text):
+    def get_coordinates_fuzzy(self, search_text, show_progress=False):
         """
         Tìm tọa độ text trong PDF gốc bằng Fuzzy Search.
         Chiến lược: Chỉ tìm kiếm một đoạn ngắn đặc trưng (Signature Phrase) ở đầu chunk.
@@ -61,8 +61,13 @@ class LandLawChunkerFinal:
         locations = []
         pages_found = set()
 
+        total_pages = len(self.doc)
         # Quét toàn bộ document (Có thể tối ưu bằng cách giới hạn range nếu biết trước)
         for i, page in enumerate(self.doc):
+            # Log progress for long searches (every 100 pages)
+            if show_progress and i > 0 and i % 100 == 0:
+                print(f"      🔎 Tìm tọa độ... {i}/{total_pages} trang")
+
             # search_for trả về list các Rect (x0, y0, x1, y1)
             quads = page.search_for(search_phrase)
 
@@ -109,7 +114,7 @@ class LandLawChunkerFinal:
 
             # 1. Tạo text sạch để lưu DB
             final_db_text = self.clean_text_for_embedding(
-                f"{article_title} {full_text}"
+                f"{article_title}: {full_text}"
             )
 
             # 2. Tìm tọa độ (Dùng text gốc chưa clean quá nhiều để dễ match)
@@ -168,7 +173,7 @@ class LandLawChunkerFinal:
                 # Lưu ý: article_preamble cần được clean nhẹ để nối chuỗi đẹp hơn
                 clean_art_preamble = self.clean_text_for_embedding(article_preamble)
 
-                full_chunk_text = f"{article_title} {clean_art_preamble} Khoản {clause_id}. {clause_content}"
+                full_chunk_text = f"{article_title}: {clean_art_preamble} Khoản {clause_id}. {clause_content}"
                 final_db_text = self.clean_text_for_embedding(full_chunk_text)
 
                 # Tìm tọa độ: Dùng nội dung gốc của khoản để tìm
@@ -209,7 +214,7 @@ class LandLawChunkerFinal:
 
                     # Tạo Chunk Điểm (Full Context)
                     # Prepend context: Tiêu đề + Lời dẫn Điều + Khoản số + Lời dẫn Khoản
-                    full_chunk_text = f"{article_title} {clean_art_preamble} Khoản {clause_id}. {clean_clause_preamble} Điểm {point_id}) {point_content}"
+                    full_chunk_text = f"{article_title}: {clean_art_preamble} Khoản {clause_id}. {clean_clause_preamble} Điểm {point_id}) {point_content}"
                     final_db_text = self.clean_text_for_embedding(full_chunk_text)
 
                     # Tìm tọa độ điểm
@@ -237,8 +242,10 @@ class LandLawChunkerFinal:
 
         full_text = ""
         # 1. Gộp trang để xử lý nội dung liền mạch
+        print(f"📄 Đang đọc nội dung PDF...")
         for page in self.doc:
             full_text += page.get_text() + "\n"
+        print(f"✓ Đã đọc xong {len(self.doc)} trang")
 
         # 2. Pattern bắt các tiêu đề cấu trúc (Hierarchy)
         # Regex này tìm dòng bắt đầu bằng Chương, Mục hoặc Điều
@@ -248,10 +255,18 @@ class LandLawChunkerFinal:
 
         matches = list(re.finditer(hierarchy_pattern, full_text))
         print(f"🔍 Tìm thấy {len(matches)} điểm đánh dấu cấu trúc.")
+        print(f"⏳ Bắt đầu xử lý chi tiết...\n")
 
         for i, match in enumerate(matches):
             marker_type = match.group(1)  # Chương I, Mục 1, Điều 1.
             content_title = match.group(3).strip()
+
+            # Progress indicator every 10 items or for articles
+            if i % 10 == 0 or marker_type.startswith("Điều"):
+                progress_pct = (i / len(matches)) * 100
+                print(
+                    f"📍 [{i+1}/{len(matches)} - {progress_pct:.1f}%] {marker_type} - {content_title[:60]}..."
+                )
 
             start_idx = match.end()
             # Nội dung kết thúc tại điểm bắt đầu của match tiếp theo, hoặc hết văn bản
@@ -301,8 +316,17 @@ class LandLawChunkerFinal:
                     }
                 )
                 self.chunks.extend(chunks)
+                print(
+                    f"   ✓ Điều {art_id}: {len(chunks)} chunks | Tổng: {len(self.chunks)}"
+                )
 
-        print(f"✅ Hoàn thành! Tổng cộng {len(self.chunks)} chunks được tạo ra.")
+            # Checkpoint every 50 items
+            if i > 0 and (i + 1) % 50 == 0:
+                print(
+                    f"\n🎯 Checkpoint: {i+1}/{len(matches)} ({(i+1)/len(matches)*100:.1f}%) - {len(self.chunks)} chunks tổng\n"
+                )
+
+        print(f"\n✅ Hoàn thành! Tổng cộng {len(self.chunks)} chunks được tạo ra.")
         return self.chunks
 
 
