@@ -2,6 +2,8 @@ import fitz  # PyMuPDF
 import re
 import json
 
+from langchain_core.documents import Document
+
 
 class LandLawChunkerFinal:
     def __init__(self, pdf_path):
@@ -18,6 +20,81 @@ class LandLawChunkerFinal:
         self.current_chapter = {"id": None, "title": None}
         self.current_section = {"id": None, "title": None}
 
+        # [MỚI] Kho lưu trữ Footnote theo trang: { page_num: "nội dung footnote" }
+        self.page_footnotes_map = {}
+
+    def get_page_content_and_footnotes(self, page):
+        """
+        Trả về 2 giá trị:
+        1. clean_text: Nội dung chính (cỡ chữ to)
+        2. footnote_text: Nội dung chú thích (cỡ chữ nhỏ)
+        """
+
+        blocks = page.get_text(
+            "dict",
+            flags=fitz.TEXT_PRESERVE_LIGATURES | fitz.TEXT_PRESERVE_WHITESPACE,
+        )["blocks"]
+        clean_text = ""
+        footnote_text = ""
+
+        # Ngưỡng cỡ chữ phân loại
+        FONT_SIZE_THRESHOLD = 12
+
+        for b in blocks:
+            if "lines" in b:
+                for l in b["lines"]:
+                    line_clean = ""
+                    line_note = ""
+                    for s in l["spans"]:
+                        text_segment = s["text"]
+                        if s["size"] > FONT_SIZE_THRESHOLD:
+                            line_clean += text_segment
+                        else:
+                            # Lọc rác: Bỏ qua số trang đơn lẻ nếu nó lẫn vào footnote
+                            if not re.match(r"^\s*\d+\s*$", text_segment):
+                                line_note += text_segment
+
+                    if line_clean.strip():
+                        clean_text += line_clean + "\n"
+                    if line_note.strip():
+                        footnote_text += line_note + " "  # Nối footnote thành dòng dài
+
+        return clean_text, footnote_text.strip()
+
+    def log_structure_hierarchy(self, matches):
+        """
+        In ra cấu trúc cây của văn bản luật dựa trên kết quả Regex.
+        """
+        print(f"\n🔍 Tìm thấy {len(matches)} điểm đánh dấu cấu trúc.")
+        print("=" * 60)
+        print(f"{'LOẠI':<10} | {'CHI TIẾT':<50}")
+        print("=" * 60)
+
+        count_chuong = 0
+        count_muc = 0
+        count_dieu = 0
+
+        for m in matches:
+            marker = m.group(1).strip()  # VD: Chương I, Mục 1, Điều 1.
+            title = m.group(3).strip()  # VD: Phạm vi điều chỉnh
+
+            if marker.startswith("Chương"):
+                count_chuong += 1
+                print(f"📘 {marker}: {title.upper()}")
+            elif marker.startswith("Mục"):
+                count_muc += 1
+                print(f"  📂 {marker}: {title}")
+            elif marker.startswith("Điều"):
+                count_dieu += 1
+                display_title = (title[:50] + "...") if len(title) > 50 else title
+                print(f"    📄 {marker} {display_title}")
+
+        print("=" * 60)
+        print(
+            f"📊 THỐNG KÊ: {count_chuong} Chương | {count_muc} Mục | {count_dieu} Điều"
+        )
+        print("=" * 60 + "\n")
+
     def clean_text_for_embedding(self, text):
         """
         Làm sạch text triệt để để lưu vào DB (dùng cho semantic search).
@@ -25,16 +102,14 @@ class LandLawChunkerFinal:
         # 1. Xóa đánh dấu trang và header/footer cố định
         # Xóa dòng "--- PAGE 123 ---"
         text = re.sub(r"--- PAGE \d+ ---", "", text)
+        # Xóa các số trang đơn lẻ ở đầu/cuối dòng (thường là số trang)
+        text = re.sub(r"^\s*\d+\s*$", "", text, flags=re.MULTILINE)
+        # Xóa số trang ở giữa dòng với format " - 123 - " hoặc " 123 "
+        text = re.sub(r"\s+-\s*\d+\s+-\s*", " ", text)
+        text = re.sub(r"\s+\d+\s+(?=\n|$)", " ", text)
+
         text = re.sub(r"CỘNG HÒA XÃ HỘI CHỦ NGHĨA VIỆT NAM", "", text)
         text = re.sub(r"Độc lập - Tự do - Hạnh phúc", "", text)
-
-        # 2. Xóa Footnote/Source Tags (FIXED)
-        # File của bạn chứa các tag như , ...
-        # Regex: \[ (dấu ngoặc vuông mở), source:, \s* (khoảng trắng tùy ý), \d+ (số), \] (dấu ngoặc vuông đóng)
-        text = re.sub(r"\[source:\s*\d+\]", "", text)
-
-        # 3. Xóa các ký tự chỉ số trên (footnote nhỏ: ¹, ², ³...) thường gặp trong VBHN
-        text = re.sub(r"[¹²³⁴⁵⁶⁷⁸⁹⁰]", "", text)
 
         # 4. Nối dòng (Text Reconstruction)
         # Thay thế xuống dòng đơn lẻ bằng khoảng trắng (để nối câu bị ngắt)
@@ -94,6 +169,21 @@ class LandLawChunkerFinal:
 
         return list(pages_found), locations
 
+    # --- Hàm helper để lấy footnote từ danh sách trang ---
+    def _lookup_footnotes(self, page_numbers):
+        """
+        Input: List các số trang [1, 2]
+        Output: String gộp footnote (VD: "[Trang 1]: Note...\n[Trang 2]: Note...")
+        """
+        collected_notes = []
+        for p in page_numbers:
+            if p in self.page_footnotes_map:
+                note_content = self.page_footnotes_map[p]
+                if note_content:
+                    collected_notes.append(f"[Trang {p}]: {note_content}")
+
+        return "\n".join(collected_notes) if collected_notes else ""
+
     def recursive_split(self, article_dict):
         """
         Chiến lược: Recursive Stemming + Adaptive Chunking
@@ -124,20 +214,23 @@ class LandLawChunkerFinal:
             # Lấy 100 ký tự đầu của nội dung Điều làm key tìm kiếm
             search_key = full_text[:100]
             pgs, coords = self.get_coordinates_fuzzy(search_key)
+            footnotes_str = self._lookup_footnotes(pgs)  # Tra cứu footnote
 
+            chunk_id = f"law_{self.law_id}_art_{article_id}"
             return [
-                {
-                    "id": f"law_{self.law_id}_art_{article_id}",
-                    "text": final_db_text,
-                    "metadata": {
+                Document(
+                    page_content=final_db_text,
+                    metadata={
                         **article_dict["metadata"],
+                        "chunk_id": chunk_id,
                         "chunk_type": "full_article",
                         "clause_id": None,
                         "point_id": None,
                         "page_number": pgs,
                         "coordinates": coords,
+                        "chunk_footnotes": footnotes_str,
                     },
-                }
+                )
             ]
 
         # Case B: Cắt nhỏ (Recursive Logic)
@@ -181,21 +274,24 @@ class LandLawChunkerFinal:
 
                 # Tìm tọa độ: Dùng nội dung gốc của khoản để tìm
                 pgs, coords = self.get_coordinates_fuzzy(clause_content[:100])
+                footnotes_str = self._lookup_footnotes(pgs)
 
+                chunk_id = f"law_{self.law_id}_art_{article_id}_clause_{clause_id}"
                 results.append(
-                    {
-                        "id": f"law_{self.law_id}_art_{article_id}_clause_{clause_id}",
-                        "text": final_db_text,
-                        "metadata": {
+                    Document(
+                        page_content=final_db_text,
+                        metadata={
                             **article_dict["metadata"],
+                            "chunk_id": chunk_id,
                             "chunk_type": "clause",
                             "clause_id": clause_id,
                             "point_id": None,
                             "page_number": pgs,
                             "coordinates": coords,
                             "has_points": has_points,  # Flag đánh dấu
+                            "chunk_footnotes": footnotes_str,
                         },
-                    }
+                    )
                 )
             else:
                 # TRƯỜNG HỢP TÁCH (SPLIT): Cắt sâu xuống cấp Điểm
@@ -222,20 +318,23 @@ class LandLawChunkerFinal:
 
                     # Tìm tọa độ điểm
                     pgs, coords = self.get_coordinates_fuzzy(point_content[:100])
+                    footnotes_str = self._lookup_footnotes(pgs)
 
+                    chunk_id = f"law_{self.law_id}_art_{article_id}_clause_{clause_id}_point_{point_id}"
                     results.append(
-                        {
-                            "id": f"law_{self.law_id}_art_{article_id}_clause_{clause_id}_point_{point_id}",
-                            "text": final_db_text,
-                            "metadata": {
+                        Document(
+                            page_content=final_db_text,
+                            metadata={
                                 **article_dict["metadata"],
+                                "chunk_id": chunk_id,
                                 "chunk_type": "point",
                                 "clause_id": clause_id,
                                 "point_id": point_id,
                                 "page_number": pgs,
                                 "coordinates": coords,
+                                "chunk_footnotes": footnotes_str,
                             },
-                        }
+                        )
                     )
 
         return results
@@ -244,11 +343,20 @@ class LandLawChunkerFinal:
         print(f"🚀 Bắt đầu xử lý file: {self.pdf_path}")
 
         full_text = ""
-        # 1. Gộp trang để xử lý nội dung liền mạch
-        print(f"📄 Đang đọc nội dung PDF...")
-        for page in self.doc:
-            full_text += page.get_text() + "\n"
-        print(f"✓ Đã đọc xong {len(self.doc)} trang")
+        print(f"📄 Đang đọc PDF: Tách nội dung chính và Footnote...")
+
+        # 1. Duyệt qua từng trang để tách Content và Footnote ngay từ đầu
+        for i, page in enumerate(self.doc):
+            page_num = i + 1
+            clean, note = self.get_page_content_and_footnotes(page)
+
+            full_text += clean + "\n"
+
+            # Lưu footnote vào map nếu có
+            if note:
+                self.page_footnotes_map[page_num] = note
+
+        print(f"✓ Đã đọc xong {len(self.doc)} trang. Đã lưu index Footnote.")
 
         # 2. Pattern bắt các tiêu đề cấu trúc (Hierarchy)
         # Regex này tìm dòng bắt đầu bằng Chương, Mục hoặc Điều
@@ -257,7 +365,7 @@ class LandLawChunkerFinal:
         )
 
         matches = list(re.finditer(hierarchy_pattern, full_text))
-        print(f"🔍 Tìm thấy {len(matches)} điểm đánh dấu cấu trúc.")
+        self.log_structure_hierarchy(matches)
         print(f"⏳ Bắt đầu xử lý chi tiết...\n")
 
         for i, match in enumerate(matches):
@@ -346,8 +454,16 @@ if __name__ == "__main__":
 
         # Xuất kết quả
         OUTPUT_FILE = "land_law_chunks_final.json"
+        # Convert Document objects to dictionaries for JSON serialization
+        docs_data = [
+            {
+                "page_content": doc.page_content,
+                "metadata": doc.metadata,
+            }
+            for doc in final_data
+        ]
         with open(OUTPUT_FILE, "w", encoding="utf-8") as f:
-            json.dump(final_data, f, ensure_ascii=False, indent=2)
+            json.dump(docs_data, f, ensure_ascii=False, indent=2)
 
         print(f"💾 Dữ liệu đã được lưu vào: {OUTPUT_FILE}")
 
